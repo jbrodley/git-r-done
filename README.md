@@ -54,3 +54,11 @@ It's one SwiftUI file (`GitRDone.swift`) with no dependencies. Each refresh does
 - Right after a push, GitHub computes mergeability lazily, so a PR may show `checking…` until the next refresh.
 - Orgs that restrict OAuth app access may not appear in `gh api user/orgs`.
 - The app is ad-hoc signed and isn't notarized. Build it locally rather than downloading a binary.
+
+## License
+
+Copyright © 2026 Justin Brodley. Licensed under the [Mozilla Public License 2.0](LICENSE).
+
+You're free to use, modify and ship this. If you distribute a modified version of these files, you must publish those changes under MPL-2.0, and you must keep the copyright and license notices.
+
+**Please give back:** if you improve it, open a PR here. If you build something on it, a credit and a link back to this repo are appreciated.
