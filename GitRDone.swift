@@ -6,6 +6,7 @@ struct PR: Identifiable, Decodable, Hashable {
     let merge: String      // mergeStateStatus: CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE, UNKNOWN...
     let checks: String     // SUCCESS, FAILURE, ERROR, PENDING, EXPECTED, NONE
     let unresolved: Int
+    let commentURL: String?  // first unresolved review thread
     let method: String     // repo's default merge method for the viewer: MERGE, SQUASH, REBASE
     var id: String { url }
     var ready: Bool { merge == "CLEAN" && !isDraft && unresolved == 0 }
@@ -29,13 +30,14 @@ query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on
   number title url isDraft mergeStateStatus
   repository { nameWithOwner viewerDefaultMergeMethod }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-  reviewThreads(first: 100) { nodes { isResolved } } } } } }
+  reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { url } } } } } } } }
 """
 let flatten = """
 [.data.search.nodes[] | {repo: .repository.nameWithOwner, number, title, url, isDraft,
   merge: .mergeStateStatus, method: .repository.viewerDefaultMergeMethod,
   checks: (.commits.nodes[0].commit.statusCheckRollup.state // "NONE"),
-  unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length)}]
+  unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length),
+  commentURL: ([.reviewThreads.nodes[] | select(.isResolved | not) | .comments.nodes[0].url][0])}]
 """
 
 func gh(_ args: [String]) throws -> Data {
@@ -121,8 +123,10 @@ struct Row: View {
             }
             Spacer(minLength: 4)
             if pr.unresolved > 0 {
-                Label("\(pr.unresolved)", systemImage: "text.bubble.fill")
-                    .font(.system(size: 12)).foregroundStyle(.orange).help("Unresolved review threads")
+                Button { openInChrome(pr.commentURL ?? pr.url) } label: {
+                    Label("\(pr.unresolved)", systemImage: "text.bubble.fill")
+                        .font(.system(size: 12)).foregroundStyle(.orange)
+                }.buttonStyle(.plain).help("Open first unresolved review thread")
             }
             if pr.ready {
                 // custom style: system prominent buttons go grey whenever the window isn't key
