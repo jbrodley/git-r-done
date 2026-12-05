@@ -14,14 +14,21 @@ It sits in the bottom-right corner of your screen, either floating above other w
   - ❌ checks failed
   - 🕒 checks running
   - ➖ no checks
+
+  The name of the first failing check appears next to the PR number, for example `✗ test`.
+- **Review state.** Shows whether the PR is approved, has changes requested, or still needs a review.
+- **Age.** How long the PR has been open, for example `#172 · 3d`.
 - **Unresolved review threads.** An orange bubble with the count.
-- **Merge readiness.** A green **Merge** button appears only when GitHub reports the PR as cleanly mergeable, it isn't a draft, and every review thread is resolved. Otherwise the row says why: `draft`, `conflicts`, `behind`, `blocked`, `unstable` or `checking…`.
+- **Merge readiness.** A green **Merge** button appears only when GitHub reports the PR as cleanly mergeable, it isn't a draft, and every review thread is resolved. Otherwise the row says why: `draft`, `conflicts`, `blocked`, `unstable` or `checking…`.
+- **Update button.** For PRs whose branch is `behind`, a blue **Update** button merges the base branch into the PR branch (`gh pr update-branch`).
 - **Merge with confirmation.** Uses the repo's default merge method (merge, squash or rebase).
 - **Click a PR to open it in Chrome.** Falls back to your default browser if Chrome isn't installed.
+- **Deploy panel.** When a PR leaves the list, either merged here or on GitHub, its repo appears in the panel on the right. The panel follows the latest push-triggered workflow run on the branch the PR merged into, which is your CI/CD pipeline. It shows `running 2m` while the run is going, then `deployed 5m ago`, or the failure. Click an entry to open the run. Right-click it and choose **Stop tracking** to remove it.
+- **Notifications.** You get a macOS notification when a PR's checks pass or fail, when a PR becomes ready to merge, or when a deploy finishes. Click the notification to open the PR or the run. Notifications skip hidden repos and follow the Mine toggle.
 - **Mine toggle.** The **Mine** button in the header switches between all open PRs and only the ones you wrote or are assigned to.
 - **Hide repos you don't care about.** Right-click a repo header or a PR and choose **Hide**. Bring them back from **View → Hidden Repos**. Hidden repos are remembered.
 - **View → Always on Top** switches between floating and normal window level. The setting is remembered.
-- **Auto-refresh** every 5, 30 or 60 seconds, set in **View → Refresh Every** (default 30). Press ⌘R to refresh now.
+- **Auto-refresh.** The PR list refreshes every 5, 30 or 60 seconds, set in **View → Refresh Every** (default 30). Press ⌘R to refresh now. The deploy panel runs on its own schedule (see below).
 
 ## Requirements
 
@@ -50,22 +57,32 @@ It's one SwiftUI file (`GitRDone.swift`) with no dependencies. Here's what it do
 
 1. At launch, `gh api user` and `gh api user/orgs` find your login and your orgs. Restart the app after joining a new org.
 2. On each refresh, one GraphQL search, `is:pr is:open archived:false user:<you> org:<org>…`, fetches the PRs. `gh --jq` flattens the results.
-   The search costs about 3 GraphQL points, so even the 5-second refresh (about 2,160 points an hour) stays under GitHub's 5,000 points an hour.
+   The search costs about 4 GraphQL points, so even the 5-second refresh (about 2,880 points an hour) stays under GitHub's 5,000 points an hour.
 3. Clicking the comment bubble looks up the first unresolved thread's link on demand.
-4. Merging runs `gh pr merge <url> --<method>`.
+4. Merging runs `gh pr merge <url> --<method>`. **Update** runs `gh pr update-branch <url>`.
+5. The deploy panel makes one REST call per tracked repo, `actions/runs?event=push&branch=<base>&per_page=1`. It calls every 10 seconds while a run is in progress or within 3 minutes of a merge, otherwise every 5 minutes. REST has its own 5,000-requests-an-hour limit, separate from GraphQL.
+   This is cheaper than `gh run watch`, which polls every 3 seconds by default.
+
+| What | When | Cost |
+|---|---|---|
+| PR list | every 5, 30 or 60 s (your choice) | ~4 GraphQL points |
+| Deploy panel | 10 s while running, otherwise 5 min | 1 REST call per tracked repo |
+| Comment link | on click | 1 GraphQL point |
 
 ## Known limits
 
 - Shows only the first 100 open PRs.
 - Right after a push, GitHub computes mergeability lazily, so a PR may show `checking…` until the next refresh.
 - Orgs that restrict OAuth app access may not appear in `gh api user/orgs`.
+- Merges are detected only while the app is running: a PR that vanishes from the open list between two refreshes counts as merged. That includes PRs closed without merging, which add the repo to the deploy panel too.
+- The deploy panel shows the newest push-triggered run. If one merge starts several workflows, it shows the one that started last.
+- With **Mine** off, you also get notifications for bot PRs, such as dependency updates.
 - The app is ad-hoc signed and isn't notarized. Build it locally rather than downloading a binary.
 
 ## Ideas / not yet built
 
 - **Keyword filter:** hide every repo whose name matches a word, such as `sandbox` or `archive`.
 - **Repo picker:** a checklist of repos to show, as an alternative to hiding them one at a time.
-- **Update branch button** for PRs that show `behind`.
 
 ## License
 

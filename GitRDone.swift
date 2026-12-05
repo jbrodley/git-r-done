@@ -1,10 +1,15 @@
 import SwiftUI
 import AppKit
+import UserNotifications
 
 struct PR: Identifiable, Decodable, Hashable {
     let repo: String, number: Int, title: String, url: String, isDraft: Bool
+    let base: String       // branch it merges into; CD runs are watched there
     let merge: String      // mergeStateStatus: CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE, UNKNOWN...
     let checks: String     // SUCCESS, FAILURE, ERROR, PENDING, EXPECTED, NONE
+    let failed: String?    // name of the first failing check
+    let review: String?    // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, or nil
+    let created: String    // ISO 8601
     let unresolved: Int
     let mine: Bool  // authored by or assigned to me
     let method: String     // repo's default merge method for the viewer: MERGE, SQUASH, REBASE
@@ -24,20 +29,30 @@ struct PR: Identifiable, Decodable, Hashable {
     }
 }
 
+// Latest push-triggered workflow run on a branch: what a merge kicks off (CI/CD).
+struct Deploy: Decodable, Equatable {
+    let name: String, status: String, conclusion: String?, url: String, created: String, updated: String
+    var running: Bool { status != "completed" }
+}
+
 // GraphQL flattened by gh's --jq into [PR]
 let query = """
 query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on PullRequest {
-  number title url isDraft mergeStateStatus viewerDidAuthor
+  number title url isDraft mergeStateStatus viewerDidAuthor baseRefName reviewDecision createdAt
   assignees(first: 10) { nodes { isViewer } }
   repository { nameWithOwner viewerDefaultMergeMethod }
-  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state
+    contexts(first: 30) { nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } }
   reviewThreads(first: 100) { nodes { isResolved } } } } } }
 """
 let flatten = """
 [.data.search.nodes[] | {repo: .repository.nameWithOwner, number, title, url, isDraft,
+  base: .baseRefName, review: .reviewDecision, created: .createdAt,
   merge: .mergeStateStatus, method: .repository.viewerDefaultMergeMethod,
   mine: (.viewerDidAuthor or any(.assignees.nodes[]; .isViewer)),
   checks: (.commits.nodes[0].commit.statusCheckRollup.state // "NONE"),
+  failed: ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
+    | select((.conclusion // .state) | IN("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE")) | (.name // .context)][0]),
   unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length)}]
 """
 
@@ -70,7 +85,7 @@ func searchQuery() throws -> String {
     return "is:pr is:open archived:false user:\(me) \(orgs)"
 }
 
-// Costs ~2 GraphQL points; nesting thread comments here made it ~102, too much to poll.
+// Costs ~4 GraphQL points; nesting thread comments here made it ~102, too much to poll.
 // shortcut: first 100 results only, paginate if you ever have >100 open PRs
 func fetchPRs(_ q: String) throws -> [PR] {
     let data = try gh(["api", "graphql", "-f", "query=\(query)", "-f", "q=\(q)", "--jq", flatten])
@@ -86,11 +101,69 @@ func firstUnresolvedCommentURL(_ prURL: String) throws -> String? {
     return url.isEmpty ? nil : url
 }
 
+// target is "owner/repo|branch". One REST call.
+// shortcut: shows only the newest push run; if a merge starts CI and CD separately, whichever started last wins
+func fetchDeploy(_ target: String) throws -> Deploy? {
+    let parts = target.split(separator: "|", maxSplits: 1).map(String.init)
+    guard parts.count == 2 else { return nil }
+    let branch = parts[1].addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? parts[1]
+    let out = try gh(["api", "repos/\(parts[0])/actions/runs?event=push&per_page=1&branch=\(branch)", "--jq",
+                      ".workflow_runs[0] // empty | {name, status, conclusion, url: .html_url, created: .created_at, updated: .updated_at}"])
+    return out.isEmpty ? nil : try JSONDecoder().decode(Deploy.self, from: out)
+}
+
+func ago(_ iso: String, now: Date = Date()) -> String {
+    guard let d = ISO8601DateFormatter().date(from: iso) else { return "" }
+    let s = max(0, Int(now.timeIntervalSince(d)))
+    switch s {
+    case ..<60: return "\(s)s"
+    case ..<3600: return "\(s / 60)m"
+    case ..<86400: return "\(s / 3600)h"
+    default: return "\(s / 86400)d"
+    }
+}
+
+final class Notifier: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = Notifier()
+    func start() {
+        let c = UNUserNotificationCenter.current()
+        c.delegate = self
+        c.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+    func send(_ title: String, _ body: String, url: String) {
+        let c = UNMutableNotificationContent()
+        c.title = title; c.body = body; c.userInfo = ["url": url]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+    }
+    // show banners even while the app is frontmost
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        if let u = response.notification.request.content.userInfo["url"] as? String {
+            DispatchQueue.main.async { openInChrome(u) }
+        }
+        done()
+    }
+}
+
 @MainActor final class Store: ObservableObject {
     @Published var prs: [PR] = []
     @Published var error: String?
     @Published var loading = false
+    @Published var deploys: [String: Deploy] = [:]
+    // repos|branches to watch for CD; added when one of their PRs leaves the open list (merged or closed)
+    @Published var targets: [String] = UserDefaults.standard.stringArray(forKey: "deployTargets") ?? [] {
+        didSet { UserDefaults.standard.set(targets, forKey: "deployTargets") }
+    }
     var q: String?
+    var loaded = false
+    var deployLoading = false
+    var lastMerge = Date.distantPast
+    // poll deploys every 10s while one runs or right after a merge (its run may not exist yet), else every 5 min
+    var deployFast: Bool { deploys.values.contains(where: \.running) || Date().timeIntervalSince(lastMerge) < 180 }
 
     func refresh() {
         guard !loading else { return }
@@ -104,22 +177,75 @@ func firstUnresolvedCommentURL(_ prURL: String) throws -> String? {
             await MainActor.run {
                 self.loading = false
                 switch result {
-                case .success(let (q, prs)): self.q = q; self.prs = prs; self.error = nil
+                case .success(let (q, prs)):
+                    if self.loaded { self.diff(old: self.prs, new: prs) }
+                    self.loaded = true
+                    self.q = q; self.prs = prs; self.error = nil
                 case .failure(let e): self.error = e.localizedDescription
                 }
             }
         }
     }
 
-    func merge(_ pr: PR) {
+    // Notifications and deploy tracking come from what changed between two refreshes.
+    func diff(old: [PR], new: [PR]) {
+        let d = UserDefaults.standard
+        let hidden = Set(lines(d.string(forKey: "hiddenRepos") ?? "")), onlyMine = d.bool(forKey: "onlyMine")
+        let byURL = Dictionary(new.map { ($0.url, $0) }, uniquingKeysWith: { a, _ in a })
+        for o in old where !hidden.contains(o.repo) && (!onlyMine || o.mine) {
+            guard let n = byURL[o.url] else {
+                let t = "\(o.repo)|\(o.base)"
+                if !targets.contains(t) { targets.append(t) }
+                lastMerge = Date()
+                continue
+            }
+            let name = "\(n.repo) #\(n.number)"
+            if n.checks != o.checks {
+                if n.checks == "SUCCESS" { Notifier.shared.send("✅ Checks passed", "\(name): \(n.title)", url: n.url) }
+                if n.checks == "FAILURE" || n.checks == "ERROR" {
+                    Notifier.shared.send("❌ Checks failed" + (n.failed.map { ": \($0)" } ?? ""), "\(name): \(n.title)", url: n.url)
+                }
+            }
+            if n.ready && !o.ready { Notifier.shared.send("Ready to merge", "\(name): \(n.title)", url: n.url) }
+        }
+    }
+
+    func refreshDeploys() {
+        guard !deployLoading, !targets.isEmpty else { return }
+        deployLoading = true
+        let ts = targets
         Task.detached {
-            let result = Result { try gh(["pr", "merge", pr.url, "--\(pr.method.lowercased())"]) }
+            var got: [String: Deploy] = [:]
+            // shortcut: a failed lookup keeps the last known value for that repo
+            for t in ts { if let d = try? fetchDeploy(t) { got[t] = d } }
+            let fetched = got
             await MainActor.run {
-                if case .failure(let e) = result { self.error = "Merge failed: \(e.localizedDescription)" }
+                self.deployLoading = false
+                for (t, d) in fetched {
+                    if let o = self.deploys[t], o.running, !d.running {
+                        let ok = d.conclusion == "success"
+                        Notifier.shared.send(ok ? "🚀 Deployed" : "❌ Deploy \(d.conclusion ?? "failed")",
+                                             "\(t.split(separator: "|")[0]): \(d.name)", url: d.url)
+                    }
+                    self.deploys[t] = d
+                }
+            }
+        }
+    }
+
+    func untrack(_ t: String) { targets.removeAll { $0 == t }; deploys[t] = nil }
+
+    func run(_ args: [String], failure: String) {
+        Task.detached {
+            let result = Result { try gh(args) }
+            await MainActor.run {
+                if case .failure(let e) = result { self.error = "\(failure): \(e.localizedDescription)" }
                 self.refresh()
             }
         }
     }
+    func merge(_ pr: PR) { run(["pr", "merge", pr.url, "--\(pr.method.lowercased())"], failure: "Merge failed") }
+    func updateBranch(_ pr: PR) { run(["pr", "update-branch", pr.url], failure: "Update failed") }
 }
 
 func openInChrome(_ s: String) {
@@ -131,17 +257,31 @@ func openInChrome(_ s: String) {
     }
 }
 
+// custom style: system prominent buttons go grey whenever the window isn't key
+func pill(_ title: String, _ color: Color, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Text(title).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+            .padding(.horizontal, 10).padding(.vertical, 3)
+            .background(color, in: Capsule())
+    }.buttonStyle(.plain)
+}
+
 struct Row: View {
     let pr: PR
     let onMerge: () -> Void
+    let onUpdate: () -> Void
     var body: some View {
         HStack(spacing: 6) {
             checkIcon
             VStack(alignment: .leading, spacing: 1) {
                 Text(pr.title).lineLimit(1).font(.system(size: 14))
-                Text("#\(pr.number)").font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text("#\(pr.number) · \(ago(pr.created))").foregroundStyle(.secondary)
+                    if let f = pr.failed { Text("✗ \(f)").foregroundStyle(.red) }
+                }.font(.system(size: 12)).lineLimit(1)
             }
             Spacer(minLength: 4)
+            reviewIcon.font(.system(size: 12))
             if pr.unresolved > 0 {
                 Button {
                     let url = pr.url
@@ -155,12 +295,9 @@ struct Row: View {
                 }.buttonStyle(.plain).help("Open first unresolved review thread")
             }
             if pr.ready {
-                // custom style: system prominent buttons go grey whenever the window isn't key
-                Button(action: onMerge) {
-                    Text("Merge").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
-                        .padding(.horizontal, 10).padding(.vertical, 3)
-                        .background(Color.green, in: Capsule())
-                }.buttonStyle(.plain)
+                pill("Merge", .green, action: onMerge)
+            } else if pr.blocker == "behind" {
+                pill("Update", .blue, action: onUpdate).help("Merge the base branch into this PR")
             } else if pr.blocker != "comments" {  // the bubble already says it
                 Text(pr.blocker).font(.system(size: 12)).foregroundStyle(.secondary)
             }
@@ -177,6 +314,55 @@ struct Row: View {
         default: Image(systemName: "minus.circle").foregroundStyle(.secondary).help("No checks")
         }
     }
+
+    @ViewBuilder var reviewIcon: some View {
+        switch pr.review {
+        case "APPROVED": Image(systemName: "person.fill.checkmark").foregroundStyle(.green).help("Approved")
+        case "CHANGES_REQUESTED": Image(systemName: "person.fill.xmark").foregroundStyle(.red).help("Changes requested")
+        case "REVIEW_REQUIRED": Image(systemName: "person.fill.questionmark").foregroundStyle(.secondary).help("Review required")
+        default: EmptyView()
+        }
+    }
+}
+
+struct DeployPanel: View {
+    let targets: [String]
+    let deploys: [String: Deploy]
+    let untrack: (String) -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Deploys").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(targets, id: \.self) { t in row(t, deploys[t]) }
+                }
+            }
+        }
+        .padding(8).frame(width: 170)
+    }
+
+    func row(_ t: String, _ d: Deploy?) -> some View {
+        let repo = String(t.split(separator: "|")[0].split(separator: "/").last ?? "")
+        let status: String = {
+            guard let d else { return "no runs yet" }
+            if d.running { return "running \(ago(d.created))" }
+            return (d.conclusion == "success" ? "deployed " : "\(d.conclusion ?? "done") ") + "\(ago(d.updated)) ago"
+        }()
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 4) {
+                if d?.running == true { ProgressView().controlSize(.mini) }
+                else if d?.conclusion == "success" { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+                else if d != nil { Image(systemName: "xmark.circle.fill").foregroundStyle(.red) }
+                else { Image(systemName: "minus.circle").foregroundStyle(.secondary) }
+                Text(repo).font(.system(size: 12, weight: .medium)).lineLimit(1)
+            }
+            Text(status).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { if let d { openInChrome(d.url) } }
+        .help(d.map { "\(t.replacingOccurrences(of: "|", with: " @ ")): \($0.name)" } ?? t)
+        .contextMenu { Button("Stop tracking") { untrack(t) } }
+    }
 }
 
 struct ContentView: View {
@@ -186,6 +372,9 @@ struct ContentView: View {
     @State var pending: PR?
     @AppStorage("onlyMine") var onlyMine = false
     var visible: [PR] { let h = Set(lines(hiddenRaw)); return store.prs.filter { !h.contains($0.repo) && (!onlyMine || $0.mine) } }
+    var visibleTargets: [String] {
+        let h = Set(lines(hiddenRaw)); return store.targets.filter { !h.contains(String($0.split(separator: "|")[0])) }
+    }
     @AppStorage("refreshSeconds") var refreshSeconds = 30
 
     var body: some View {
@@ -197,31 +386,47 @@ struct ContentView: View {
                 Toggle("Mine", isOn: $onlyMine).toggleStyle(.button).controlSize(.small)
                     .help("Only PRs you authored or are assigned to")
                 if store.loading { ProgressView().controlSize(.small) }
-                Button { store.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                Button { store.refresh(); store.refreshDeploys() } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).keyboardShortcut("r")
             }
             .padding(.horizontal, 8).padding(.vertical, 4)
             if let e = store.error {
                 Text(e).font(.system(size: 13)).foregroundStyle(.red).lineLimit(3).padding(.horizontal, 8)
             }
-            List {
-                ForEach(Dictionary(grouping: visible, by: \.repo).sorted { $0.key < $1.key }, id: \.key) { repo, prs in
-                    Section {
-                        ForEach(prs) { pr in Row(pr: pr) { pending = pr }.contextMenu { hideButton(repo) } }
-                    } header: {
-                        Text(repo).contextMenu { hideButton(repo) }
+            HStack(spacing: 0) {
+                List {
+                    ForEach(Dictionary(grouping: visible, by: \.repo).sorted { $0.key < $1.key }, id: \.key) { repo, prs in
+                        Section {
+                            ForEach(prs) { pr in
+                                Row(pr: pr, onMerge: { pending = pr }, onUpdate: { store.updateBranch(pr) })
+                                    .contextMenu { hideButton(repo) }
+                            }
+                        } header: {
+                            Text(repo).contextMenu { hideButton(repo) }
+                        }
                     }
                 }
-            }
                 .listStyle(.plain)
+                if !visibleTargets.isEmpty {
+                    Divider()
+                    DeployPanel(targets: visibleTargets, deploys: store.deploys, untrack: store.untrack)
+                }
+            }
         }
         .frame(minWidth: 280, minHeight: 120)
-        .onAppear { store.refresh(); applyLevel() }
+        .onAppear { Notifier.shared.start(); store.refresh(); applyLevel() }
         .onChange(of: onTop) { applyLevel() }
         .task(id: refreshSeconds) {  // restarts when the interval changes
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(refreshSeconds))
                 if !Task.isCancelled { store.refresh() }
+            }
+        }
+        .task {  // deploys run on their own cycle: 10s ticks, fetching when deployFast says so or every 5 min
+            var last = Date.distantPast
+            while !Task.isCancelled {
+                if Date().timeIntervalSince(last) >= (store.deployFast ? 10 : 300) { last = Date(); store.refreshDeploys() }
+                try? await Task.sleep(for: .seconds(10))
             }
         }
         .confirmationDialog("Merge \(pending?.repo ?? "") #\(pending?.number ?? 0)?",
@@ -252,7 +457,7 @@ struct ContentView: View {
 
     var body: some Scene {
         Window("Git-R-Done", id: "main") { ContentView() }
-            .defaultSize(width: 400, height: 300)
+            .defaultSize(width: 580, height: 300)
             .defaultPosition(.bottomTrailing)
             .commands {
                 CommandGroup(after: .toolbar) {
@@ -275,16 +480,26 @@ struct ContentView: View {
 
 func lines(_ s: String) -> [String] { s.split(separator: "\n").map(String.init) }
 
+// precondition, not assert: assert is compiled out of the -O build
 func selfTest() {
     let json = """
-    [{"repo":"a/b","number":1,"title":"t","url":"u1","isDraft":false,"merge":"CLEAN","checks":"SUCCESS","unresolved":0,"mine":true,"method":"SQUASH"},
-     {"repo":"a/b","number":2,"title":"t","url":"u2","isDraft":false,"merge":"CLEAN","checks":"SUCCESS","unresolved":2,"mine":false,"method":"MERGE"},
-     {"repo":"a/b","number":3,"title":"t","url":"u3","isDraft":true,"merge":"CLEAN","checks":"NONE","unresolved":0,"mine":false,"method":"MERGE"}]
+    [{"repo":"a/b","number":1,"title":"t","url":"u1","isDraft":false,"base":"main","created":"2026-01-01T00:00:00Z","merge":"CLEAN","checks":"SUCCESS","unresolved":0,"mine":true,"method":"SQUASH"},
+     {"repo":"a/b","number":2,"title":"t","url":"u2","isDraft":false,"base":"main","created":"2026-01-01T00:00:00Z","merge":"CLEAN","checks":"FAILURE","failed":"test","review":"APPROVED","unresolved":2,"mine":false,"method":"MERGE"},
+     {"repo":"a/b","number":3,"title":"t","url":"u3","isDraft":true,"base":"main","created":"2026-01-01T00:00:00Z","merge":"CLEAN","checks":"NONE","unresolved":0,"mine":false,"method":"MERGE"},
+     {"repo":"a/b","number":4,"title":"t","url":"u4","isDraft":false,"base":"main","created":"2026-01-01T00:00:00Z","merge":"BEHIND","checks":"SUCCESS","unresolved":0,"mine":false,"method":"MERGE"}]
     """
     let prs = try! JSONDecoder().decode([PR].self, from: Data(json.utf8))
-    assert(prs[0].ready)
-    assert(!prs[1].ready && prs[1].blocker == "comments")
-    assert(!prs[2].ready && prs[2].blocker == "draft")
+    precondition(prs[0].ready)
+    precondition(!prs[1].ready && prs[1].blocker == "comments" && prs[1].failed == "test")
+    precondition(!prs[2].ready && prs[2].blocker == "draft")
+    precondition(!prs[3].ready && prs[3].blocker == "behind")
+    let t0 = ISO8601DateFormatter().date(from: "2026-01-01T00:00:00Z")!
+    precondition(ago("2026-01-01T00:00:00Z", now: t0.addingTimeInterval(90)) == "1m")
+    precondition(ago("2026-01-01T00:00:00Z", now: t0.addingTimeInterval(3 * 86400)) == "3d")
     let live = try! fetchPRs(try! searchQuery())  // exercises gh + jq + decode end to end
-    print("selftest ok; live PRs: \(live.count), ready: \(live.filter(\.ready).count), mine: \(live.filter(\.mine).count)")
+    print("selftest ok; live PRs: \(live.count), ready: \(live.filter(\.ready).count), mine: \(live.filter(\.mine).count), failing: \(live.compactMap(\.failed))")
+    if let pr = live.first {
+        let d = try! fetchDeploy("\(pr.repo)|\(pr.base)")
+        print("deploy \(pr.repo)@\(pr.base): \(d.map { "\($0.name) \($0.status)/\($0.conclusion ?? "-") \(ago($0.updated)) ago" } ?? "none")")
+    }
 }
