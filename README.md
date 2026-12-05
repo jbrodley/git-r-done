@@ -16,6 +16,7 @@ It sits in the bottom-right corner of your screen, either floating above other w
 - **Merge readiness.** A green **Merge** button appears only when GitHub reports the PR as cleanly mergeable, it isn't a draft, and every review thread is resolved. Otherwise the row says why: `draft`, `conflicts`, `behind`, `blocked`, `unstable` or `checking…`.
 - **Merge with confirmation.** Uses the repo's default merge method (merge, squash or rebase).
 - **Click a PR to open it in Chrome.** Falls back to your default browser if Chrome isn't installed.
+- **Hide repos you don't care about.** Right-click a repo header or a PR and choose **Hide**. Bring them back from **View → Hidden Repos**. Hidden repos are remembered.
 - **View → Always on Top** switches between floating and normal window level. The setting is remembered.
 - **Auto-refresh every 60 seconds.** Press ⌘R to refresh now.
 

@@ -156,13 +156,16 @@ struct Row: View {
 struct ContentView: View {
     @StateObject var store = Store()
     @AppStorage("alwaysOnTop") var onTop = true
+    @AppStorage("hiddenRepos") var hiddenRaw = ""  // newline-separated owner/name
     @State var pending: PR?
+    var visible: [PR] { let h = Set(lines(hiddenRaw)); return store.prs.filter { !h.contains($0.repo) } }
     let timer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("\(store.prs.count) open PRs").font(.system(size: 13)).foregroundStyle(.secondary)
+                Text("\(visible.count) open PRs" + (visible.count < store.prs.count ? " (\(store.prs.count - visible.count) hidden)" : ""))
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
                 Spacer()
                 if store.loading { ProgressView().controlSize(.small) }
                 Button { store.refresh() } label: { Image(systemName: "arrow.clockwise") }
@@ -173,8 +176,12 @@ struct ContentView: View {
                 Text(e).font(.system(size: 13)).foregroundStyle(.red).lineLimit(3).padding(.horizontal, 8)
             }
             List {
-                ForEach(Dictionary(grouping: store.prs, by: \.repo).sorted { $0.key < $1.key }, id: \.key) { repo, prs in
-                    Section(repo) { ForEach(prs) { pr in Row(pr: pr) { pending = pr } } }
+                ForEach(Dictionary(grouping: visible, by: \.repo).sorted { $0.key < $1.key }, id: \.key) { repo, prs in
+                    Section {
+                        ForEach(prs) { pr in Row(pr: pr) { pending = pr }.contextMenu { hideButton(repo) } }
+                    } header: {
+                        Text(repo).contextMenu { hideButton(repo) }
+                    }
                 }
             }
                 .listStyle(.plain)
@@ -189,6 +196,10 @@ struct ContentView: View {
         } message: { Text(pending?.title ?? "") }
     }
 
+    func hideButton(_ repo: String) -> some View {
+        Button("Hide \(repo)") { hiddenRaw = (lines(hiddenRaw) + [repo]).joined(separator: "\n") }
+    }
+
     func applyLevel() {
         DispatchQueue.main.async {
             NSApp.windows.forEach { $0.level = onTop ? .floating : .normal }
@@ -198,6 +209,7 @@ struct ContentView: View {
 
 @main struct GitRDoneApp: App {
     @AppStorage("alwaysOnTop") var onTop = true
+    @AppStorage("hiddenRepos") var hiddenRaw = ""
 
     init() {
         if CommandLine.arguments.contains("--selftest") { selfTest(); exit(0) }
@@ -208,10 +220,22 @@ struct ContentView: View {
             .defaultSize(width: 400, height: 300)
             .defaultPosition(.bottomTrailing)
             .commands {
-                CommandGroup(after: .toolbar) { Toggle("Always on Top", isOn: $onTop) }
+                CommandGroup(after: .toolbar) {
+                    Toggle("Always on Top", isOn: $onTop)
+                    Menu("Hidden Repos") {
+                        let hidden = lines(hiddenRaw).sorted()
+                        if hidden.isEmpty { Text("None (right-click a repo to hide it)") }
+                        ForEach(hidden, id: \.self) { repo in
+                            Button("Show \(repo)") { hiddenRaw = lines(hiddenRaw).filter { $0 != repo }.joined(separator: "\n") }
+                        }
+                        if !hidden.isEmpty { Divider(); Button("Show All") { hiddenRaw = "" } }
+                    }
+                }
             }
     }
 }
+
+func lines(_ s: String) -> [String] { s.split(separator: "\n").map(String.init) }
 
 func selfTest() {
     let json = """
