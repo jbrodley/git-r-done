@@ -56,6 +56,13 @@ It's one SwiftUI file (`GitRDone.swift`) with no dependencies. Each refresh does
 - Orgs that restrict OAuth app access may not appear in `gh api user/orgs`.
 - The app is ad-hoc signed and isn't notarized. Build it locally rather than downloading a binary.
 
+## Ideas / not yet built
+
+- **Keyword filter:** hide every repo whose name matches a word, such as `sandbox` or `archive`.
+- **Repo picker:** a checklist of repos to show, as an alternative to hiding them one at a time.
+- **Configurable refresh interval:** currently fixed at 60 seconds.
+- **Update branch button** for PRs that show `behind`.
+
 ## License
 
 Copyright © 2026 Justin Brodley. Licensed under the [Mozilla Public License 2.0](LICENSE).
