@@ -523,6 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             i.button?.image = NSImage(systemSymbolName: "checkmark.rectangle.stack", accessibilityDescription: "Git-R-Done")
             i.button?.target = self
             i.button?.action = #selector(togglePopover)
+            i.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])  // default is left click only
             item = i
         } else if !on, let i = item {
             popover.performClose(nil)
