@@ -150,6 +150,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 }
 
 @MainActor final class Store: ObservableObject {
+    static let shared = Store()  // one store for the window and the menu bar panel, so polling never doubles
     @Published var prs: [PR] = []
     @Published var error: String?
     @Published var loading = false
@@ -164,6 +165,21 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     var lastMerge = Date.distantPast
     // poll deploys every 10s while one runs or right after a merge (its run may not exist yet), else every 5 min
     var deployFast: Bool { deploys.values.contains(where: \.running) || Date().timeIntervalSince(lastMerge) < 180 }
+
+    // Polling lives here, not in a view: in menu bar mode no view exists while the panel is closed,
+    // and notifications/deploy tracking must keep running.
+    func start() {
+        refresh()
+        Task {
+            var lastPR = Date(), lastDeploy = Date.distantPast
+            while true {
+                let s = UserDefaults.standard.integer(forKey: "refreshSeconds")
+                if Date().timeIntervalSince(lastPR) >= Double(s == 0 ? 30 : s) { lastPR = Date(); refresh() }
+                if Date().timeIntervalSince(lastDeploy) >= (deployFast ? 10 : 300) { lastDeploy = Date(); refreshDeploys() }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
 
     func refresh() {
         guard !loading else { return }
@@ -366,8 +382,10 @@ struct DeployPanel: View {
 }
 
 struct ContentView: View {
-    @StateObject var store = Store()
+    @ObservedObject var store = Store.shared
+    var inMenuBar = false
     @AppStorage("alwaysOnTop") var onTop = true
+    @AppStorage("menuBarMode") var menuBarMode = false
     @AppStorage("hiddenRepos") var hiddenRaw = ""  // newline-separated owner/name
     @State var pending: PR?
     @AppStorage("onlyMine") var onlyMine = false
@@ -375,7 +393,6 @@ struct ContentView: View {
     var visibleTargets: [String] {
         let h = Set(lines(hiddenRaw)); return store.targets.filter { !h.contains(String($0.split(separator: "|")[0])) }
     }
-    @AppStorage("refreshSeconds") var refreshSeconds = 30
 
     var body: some View {
         VStack(spacing: 0) {
@@ -388,6 +405,12 @@ struct ContentView: View {
                 if store.loading { ProgressView().controlSize(.small) }
                 Button { store.refresh(); store.refreshDeploys() } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).keyboardShortcut("r")
+                // the menu bar app has no main menu, so the same settings live here too
+                Menu {
+                    AppMenuItems()
+                    if inMenuBar { Divider(); Button("Quit Git-R-Done") { NSApp.terminate(nil) } }
+                } label: { Image(systemName: "gearshape") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }
             .padding(.horizontal, 8).padding(.vertical, 4)
             if let e = store.error {
@@ -414,21 +437,12 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 280, minHeight: 120)
-        .onAppear { Notifier.shared.start(); store.refresh(); applyLevel() }
+        .onAppear {
+            guard !inMenuBar else { return }
+            if menuBarMode { DispatchQueue.main.async { mainWindows().forEach { $0.close() } } }  // launched in menu bar mode
+            applyLevel()
+        }
         .onChange(of: onTop) { applyLevel() }
-        .task(id: refreshSeconds) {  // restarts when the interval changes
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(refreshSeconds))
-                if !Task.isCancelled { store.refresh() }
-            }
-        }
-        .task {  // deploys run on their own cycle: 10s ticks, fetching when deployFast says so or every 5 min
-            var last = Date.distantPast
-            while !Task.isCancelled {
-                if Date().timeIntervalSince(last) >= (store.deployFast ? 10 : 300) { last = Date(); store.refreshDeploys() }
-                try? await Task.sleep(for: .seconds(10))
-            }
-        }
         .confirmationDialog("Merge \(pending?.repo ?? "") #\(pending?.number ?? 0)?",
                             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })) {
             Button("Merge (\(pending?.method.lowercased() ?? ""))") { if let pr = pending { store.merge(pr) } }
@@ -440,41 +454,73 @@ struct ContentView: View {
     }
 
     func applyLevel() {
-        DispatchQueue.main.async {
-            NSApp.windows.forEach { $0.level = onTop ? .floating : .normal }
+        DispatchQueue.main.async { mainWindows().forEach { $0.level = onTop ? .floating : .normal } }
+    }
+}
+
+// The floating window only; the menu bar panel is an NSPanel and must keep its own level.
+@MainActor func mainWindows() -> [NSWindow] { NSApp.windows.filter { !($0 is NSPanel) && $0.title == "Git-R-Done" } }
+
+// Settings shared by the View menu and the gear menu.
+struct AppMenuItems: View {
+    @AppStorage("alwaysOnTop") var onTop = true
+    @AppStorage("menuBarMode") var menuBarMode = false
+    @AppStorage("hiddenRepos") var hiddenRaw = ""
+    @AppStorage("refreshSeconds") var refreshSeconds = 30
+    @Environment(\.openWindow) var openWindow
+
+    var body: some View {
+        Toggle("Show in Menu Bar", isOn: Binding(get: { menuBarMode }, set: { on in
+            menuBarMode = on
+            if on {
+                mainWindows().forEach { $0.close() }
+                NSApp.setActivationPolicy(.accessory)
+            } else {
+                NSApp.setActivationPolicy(.regular)
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }))
+        Toggle("Always on Top", isOn: $onTop).disabled(menuBarMode)
+        Picker("Refresh Every", selection: $refreshSeconds) {
+            ForEach([5, 30, 60], id: \.self) { Text("\($0) sec").tag($0) }
+        }
+        Menu("Hidden Repos") {
+            let hidden = lines(hiddenRaw).sorted()
+            if hidden.isEmpty { Text("None (right-click a repo to hide it)") }
+            ForEach(hidden, id: \.self) { repo in
+                Button("Show \(repo)") { hiddenRaw = lines(hiddenRaw).filter { $0 != repo }.joined(separator: "\n") }
+            }
+            if !hidden.isEmpty { Divider(); Button("Show All") { hiddenRaw = "" } }
         }
     }
 }
 
+// SwiftUI quits a single-Window app when that window closes; menu bar mode closes it on purpose.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
+}
+
 @main struct GitRDoneApp: App {
-    @AppStorage("alwaysOnTop") var onTop = true
-    @AppStorage("hiddenRepos") var hiddenRaw = ""
-    @AppStorage("refreshSeconds") var refreshSeconds = 30
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @AppStorage("menuBarMode") var menuBarMode = false
 
     init() {
         if CommandLine.arguments.contains("--selftest") { selfTest(); exit(0) }
+        if UserDefaults.standard.bool(forKey: "menuBarMode") { NSApplication.shared.setActivationPolicy(.accessory) }
+        Notifier.shared.start()
+        Store.shared.start()
     }
 
     var body: some Scene {
         Window("Git-R-Done", id: "main") { ContentView() }
             .defaultSize(width: 580, height: 300)
             .defaultPosition(.bottomTrailing)
-            .commands {
-                CommandGroup(after: .toolbar) {
-                    Toggle("Always on Top", isOn: $onTop)
-                    Picker("Refresh Every", selection: $refreshSeconds) {
-                        ForEach([5, 30, 60], id: \.self) { Text("\($0) sec").tag($0) }
-                    }
-                    Menu("Hidden Repos") {
-                        let hidden = lines(hiddenRaw).sorted()
-                        if hidden.isEmpty { Text("None (right-click a repo to hide it)") }
-                        ForEach(hidden, id: \.self) { repo in
-                            Button("Show \(repo)") { hiddenRaw = lines(hiddenRaw).filter { $0 != repo }.joined(separator: "\n") }
-                        }
-                        if !hidden.isEmpty { Divider(); Button("Show All") { hiddenRaw = "" } }
-                    }
-                }
-            }
+            .commands { CommandGroup(after: .toolbar) { AppMenuItems() } }
+        MenuBarExtra("Git-R-Done", systemImage: "checkmark.rectangle.stack", isInserted: $menuBarMode) {
+            ContentView(inMenuBar: true).frame(width: 580, height: 420)
+        }
+        .menuBarExtraStyle(.window)
     }
 }
 

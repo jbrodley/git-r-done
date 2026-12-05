@@ -20,7 +20,7 @@ It sits in the bottom-right corner of your screen, either floating above other w
   The name of the first failing check appears next to the PR number, for example `✗ test`.
 - **Review state.** Shows whether the PR is approved, has changes requested, or still needs a review.
 - **Age.** How long the PR has been open, for example `#172 · 3d`.
-- **Unresolved review threads.** An orange bubble with the count.
+- **Unresolved review threads.** An orange bubble shows the count. Click it to jump straight to the first unresolved thread.
 - **Merge readiness.** A green **Merge** button appears only when GitHub reports the PR as cleanly mergeable, it isn't a draft, and every review thread is resolved. Otherwise the row says why: `draft`, `conflicts`, `blocked`, `unstable` or `checking…`.
 - **Update button.** For PRs whose branch is `behind`, a blue **Update** button merges the base branch into the PR branch (`gh pr update-branch`).
 - **Merge with confirmation.** Uses the repo's default merge method (merge, squash or rebase).
@@ -28,9 +28,11 @@ It sits in the bottom-right corner of your screen, either floating above other w
 - **Deploy panel.** When a PR leaves the list, either merged here or on GitHub, its repo appears in the panel on the right. The panel follows the latest push-triggered workflow run on the branch the PR merged into, which is your CI/CD pipeline. It shows `running 2m` while the run is going, then `deployed 5m ago`, or the failure. Click an entry to open the run. Right-click it and choose **Stop tracking** to remove it.
 - **Notifications.** You get a macOS notification when a PR's checks pass or fail, when a PR becomes ready to merge, or when a deploy finishes. Click the notification to open the PR or the run. Notifications skip hidden repos and follow the Mine toggle.
 - **Mine toggle.** The **Mine** button in the header switches between all open PRs and only the ones you wrote or are assigned to.
-- **Hide repos you don't care about.** Right-click a repo header or a PR and choose **Hide**. Bring them back from **View → Hidden Repos**. Hidden repos are remembered.
-- **View → Always on Top** switches between floating and normal window level. The setting is remembered.
-- **Auto-refresh.** The PR list refreshes every 5, 30 or 60 seconds, set in **View → Refresh Every** (default 30). Press ⌘R to refresh now. The deploy panel runs on its own schedule (see below).
+- **Hide repos you don't care about.** Right-click a repo header or a PR and choose **Hide**. Bring them back from **Hidden Repos** in the settings. Hidden repos are remembered.
+- **Floating window or menu bar.** Turn on **Show in Menu Bar** to move the app into a menu bar icon. Click the icon to open the same panel. The Dock icon and window go away, and polling, notifications and deploy tracking keep running in the background. Turn the setting off to get the floating window back.
+- **Always on Top** (window mode) switches the window between floating and normal level.
+- **Auto-refresh.** The PR list refreshes every 5, 30 or 60 seconds, set under **Refresh Every** (default 30). Press ⌘R or ↻ to refresh the PRs and deploys now. The deploy panel runs on its own schedule (see below).
+- **Settings** live in the **⚙ gear menu** in the header, and in the **View** menu in window mode: Show in Menu Bar, Always on Top, Refresh Every, Hidden Repos. In menu bar mode the gear menu also has **Quit**. All settings are remembered.
 
 ## Requirements
 
