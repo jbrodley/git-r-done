@@ -159,7 +159,7 @@ struct ContentView: View {
     @AppStorage("hiddenRepos") var hiddenRaw = ""  // newline-separated owner/name
     @State var pending: PR?
     var visible: [PR] { let h = Set(lines(hiddenRaw)); return store.prs.filter { !h.contains($0.repo) } }
-    let timer = Timer.publish(every: 60, on: .main, in: .common).autoconnect()
+    @AppStorage("refreshMinutes") var refreshMinutes = 30
 
     var body: some View {
         VStack(spacing: 0) {
@@ -189,7 +189,12 @@ struct ContentView: View {
         .frame(minWidth: 280, minHeight: 120)
         .onAppear { store.refresh(); applyLevel() }
         .onChange(of: onTop) { applyLevel() }
-        .onReceive(timer) { _ in store.refresh() }
+        .task(id: refreshMinutes) {  // restarts when the interval changes
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(refreshMinutes * 60))
+                if !Task.isCancelled { store.refresh() }
+            }
+        }
         .confirmationDialog("Merge \(pending?.repo ?? "") #\(pending?.number ?? 0)?",
                             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })) {
             Button("Merge (\(pending?.method.lowercased() ?? ""))") { if let pr = pending { store.merge(pr) } }
@@ -210,6 +215,7 @@ struct ContentView: View {
 @main struct GitRDoneApp: App {
     @AppStorage("alwaysOnTop") var onTop = true
     @AppStorage("hiddenRepos") var hiddenRaw = ""
+    @AppStorage("refreshMinutes") var refreshMinutes = 30
 
     init() {
         if CommandLine.arguments.contains("--selftest") { selfTest(); exit(0) }
@@ -222,6 +228,9 @@ struct ContentView: View {
             .commands {
                 CommandGroup(after: .toolbar) {
                     Toggle("Always on Top", isOn: $onTop)
+                    Picker("Refresh Every", selection: $refreshMinutes) {
+                        ForEach([1, 5, 30, 60], id: \.self) { Text("\($0) min").tag($0) }
+                    }
                     Menu("Hidden Repos") {
                         let hidden = lines(hiddenRaw).sorted()
                         if hidden.isEmpty { Text("None (right-click a repo to hide it)") }

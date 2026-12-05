@@ -18,7 +18,7 @@ It sits in the bottom-right corner of your screen, either floating above other w
 - **Click a PR to open it in Chrome.** Falls back to your default browser if Chrome isn't installed.
 - **Hide repos you don't care about.** Right-click a repo header or a PR and choose **Hide**. Bring them back from **View → Hidden Repos**. Hidden repos are remembered.
 - **View → Always on Top** switches between floating and normal window level. The setting is remembered.
-- **Auto-refresh every 60 seconds.** Press ⌘R to refresh now.
+- **Auto-refresh** every 1, 5, 30 or 60 minutes, set in **View → Refresh Every** (default 30). Press ⌘R to refresh now.
 
 ## Requirements
 
@@ -60,7 +60,6 @@ It's one SwiftUI file (`GitRDone.swift`) with no dependencies. Each refresh does
 
 - **Keyword filter:** hide every repo whose name matches a word, such as `sandbox` or `archive`.
 - **Repo picker:** a checklist of repos to show, as an alternative to hiding them one at a time.
-- **Configurable refresh interval:** currently fixed at 60 seconds.
 - **Update branch button** for PRs that show `behind`.
 
 ## License
