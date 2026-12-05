@@ -4,6 +4,8 @@ A tiny macOS window that lists every open pull request across your personal repo
 
 It sits in the bottom-right corner of your screen, either floating above other windows or behind them, your choice.
 
+![Git-R-Done showing open PRs grouped by repo](docs/screenshot.png)
+
 ## Features
 
 - **All your open PRs in one place.** Covers every repo owned by you or by any org you belong to, grouped by repo.
