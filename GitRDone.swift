@@ -6,7 +6,6 @@ struct PR: Identifiable, Decodable, Hashable {
     let merge: String      // mergeStateStatus: CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE, UNKNOWN...
     let checks: String     // SUCCESS, FAILURE, ERROR, PENDING, EXPECTED, NONE
     let unresolved: Int
-    let commentURL: String?  // first unresolved review thread
     let method: String     // repo's default merge method for the viewer: MERGE, SQUASH, REBASE
     var id: String { url }
     var ready: Bool { merge == "CLEAN" && !isDraft && unresolved == 0 }
@@ -30,14 +29,13 @@ query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on
   number title url isDraft mergeStateStatus
   repository { nameWithOwner viewerDefaultMergeMethod }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-  reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { url } } } } } } } }
+  reviewThreads(first: 100) { nodes { isResolved } } } } } }
 """
 let flatten = """
 [.data.search.nodes[] | {repo: .repository.nameWithOwner, number, title, url, isDraft,
   merge: .mergeStateStatus, method: .repository.viewerDefaultMergeMethod,
   checks: (.commits.nodes[0].commit.statusCheckRollup.state // "NONE"),
-  unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length),
-  commentURL: ([.reviewThreads.nodes[] | select(.isResolved | not) | .comments.nodes[0].url][0])}]
+  unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length)}]
 """
 
 func gh(_ args: [String]) throws -> Data {
@@ -60,31 +58,50 @@ func gh(_ args: [String]) throws -> Data {
     return data
 }
 
-func fetchPRs() throws -> [PR] {
+// shortcut: login/orgs are looked up once per launch; restart the app after joining a new org
+func searchQuery() throws -> String {
     let me = String(decoding: try gh(["api", "user", "--jq", ".login"]), as: UTF8.self)
         .trimmingCharacters(in: .whitespacesAndNewlines)
     let orgs = String(decoding: try gh(["api", "user/orgs", "--jq", ".[].login"]), as: UTF8.self)
         .split(separator: "\n").map { "org:\($0)" }.joined(separator: " ")
-    // shortcut: first 100 results only, paginate if you ever have >100 open PRs
-    let q = "is:pr is:open archived:false user:\(me) \(orgs)"
+    return "is:pr is:open archived:false user:\(me) \(orgs)"
+}
+
+// Costs ~2 GraphQL points; nesting thread comments here made it ~102, too much to poll.
+// shortcut: first 100 results only, paginate if you ever have >100 open PRs
+func fetchPRs(_ q: String) throws -> [PR] {
     let data = try gh(["api", "graphql", "-f", "query=\(query)", "-f", "q=\(q)", "--jq", flatten])
     return try JSONDecoder().decode([PR].self, from: data).sorted { ($0.repo, $0.number) < ($1.repo, $1.number) }
+}
+
+// Fetched on click only, so the poll stays cheap.
+func firstUnresolvedCommentURL(_ prURL: String) throws -> String? {
+    let q = "query($u: URI!) { resource(url: $u) { ... on PullRequest { reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { url } } } } } } }"
+    let out = try gh(["api", "graphql", "-f", "query=\(q)", "-f", "u=\(prURL)", "--jq",
+                      "[.data.resource.reviewThreads.nodes[] | select(.isResolved | not) | .comments.nodes[0].url][0] // empty"])
+    let url = String(decoding: out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    return url.isEmpty ? nil : url
 }
 
 @MainActor final class Store: ObservableObject {
     @Published var prs: [PR] = []
     @Published var error: String?
     @Published var loading = false
+    var q: String?
 
     func refresh() {
         guard !loading else { return }
         loading = true
+        let cached = q
         Task.detached {
-            let result = Result { try fetchPRs() }
+            let result = Result { () throws -> (String, [PR]) in
+                let q = try cached ?? searchQuery()
+                return (q, try fetchPRs(q))
+            }
             await MainActor.run {
                 self.loading = false
                 switch result {
-                case .success(let prs): self.prs = prs; self.error = nil
+                case .success(let (q, prs)): self.q = q; self.prs = prs; self.error = nil
                 case .failure(let e): self.error = e.localizedDescription
                 }
             }
@@ -123,7 +140,13 @@ struct Row: View {
             }
             Spacer(minLength: 4)
             if pr.unresolved > 0 {
-                Button { openInChrome(pr.commentURL ?? pr.url) } label: {
+                Button {
+                    let url = pr.url
+                    Task.detached {
+                        let comment = (try? firstUnresolvedCommentURL(url)) ?? nil
+                        await MainActor.run { openInChrome(comment ?? url) }
+                    }
+                } label: {
                     Label("\(pr.unresolved)", systemImage: "text.bubble.fill")
                         .font(.system(size: 12)).foregroundStyle(.orange)
                 }.buttonStyle(.plain).help("Open first unresolved review thread")
@@ -159,7 +182,7 @@ struct ContentView: View {
     @AppStorage("hiddenRepos") var hiddenRaw = ""  // newline-separated owner/name
     @State var pending: PR?
     var visible: [PR] { let h = Set(lines(hiddenRaw)); return store.prs.filter { !h.contains($0.repo) } }
-    @AppStorage("refreshMinutes") var refreshMinutes = 30
+    @AppStorage("refreshSeconds") var refreshSeconds = 30
 
     var body: some View {
         VStack(spacing: 0) {
@@ -189,9 +212,9 @@ struct ContentView: View {
         .frame(minWidth: 280, minHeight: 120)
         .onAppear { store.refresh(); applyLevel() }
         .onChange(of: onTop) { applyLevel() }
-        .task(id: refreshMinutes) {  // restarts when the interval changes
+        .task(id: refreshSeconds) {  // restarts when the interval changes
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(refreshMinutes * 60))
+                try? await Task.sleep(for: .seconds(refreshSeconds))
                 if !Task.isCancelled { store.refresh() }
             }
         }
@@ -215,7 +238,7 @@ struct ContentView: View {
 @main struct GitRDoneApp: App {
     @AppStorage("alwaysOnTop") var onTop = true
     @AppStorage("hiddenRepos") var hiddenRaw = ""
-    @AppStorage("refreshMinutes") var refreshMinutes = 30
+    @AppStorage("refreshSeconds") var refreshSeconds = 30
 
     init() {
         if CommandLine.arguments.contains("--selftest") { selfTest(); exit(0) }
@@ -228,8 +251,8 @@ struct ContentView: View {
             .commands {
                 CommandGroup(after: .toolbar) {
                     Toggle("Always on Top", isOn: $onTop)
-                    Picker("Refresh Every", selection: $refreshMinutes) {
-                        ForEach([1, 5, 30, 60], id: \.self) { Text("\($0) min").tag($0) }
+                    Picker("Refresh Every", selection: $refreshSeconds) {
+                        ForEach([5, 30, 60], id: \.self) { Text("\($0) sec").tag($0) }
                     }
                     Menu("Hidden Repos") {
                         let hidden = lines(hiddenRaw).sorted()
@@ -256,6 +279,6 @@ func selfTest() {
     assert(prs[0].ready)
     assert(!prs[1].ready && prs[1].blocker == "comments")
     assert(!prs[2].ready && prs[2].blocker == "draft")
-    let live = try! fetchPRs()  // exercises gh + jq + decode end to end
+    let live = try! fetchPRs(try! searchQuery())  // exercises gh + jq + decode end to end
     print("selftest ok; live PRs: \(live.count), ready: \(live.filter(\.ready).count)")
 }
