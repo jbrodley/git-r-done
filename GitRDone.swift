@@ -439,7 +439,7 @@ struct ContentView: View {
         .frame(minWidth: 280, minHeight: 120)
         .onAppear {
             guard !inMenuBar else { return }
-            if menuBarMode { DispatchQueue.main.async { mainWindows().forEach { $0.close() } } }  // launched in menu bar mode
+            if menuBarMode { DispatchQueue.main.async { mainWindows().forEach { $0.orderOut(nil) } } }  // launched in menu bar mode
             applyLevel()
         }
         .onChange(of: onTop) { applyLevel() }
@@ -472,12 +472,15 @@ struct AppMenuItems: View {
     var body: some View {
         Toggle("Show in Menu Bar", isOn: Binding(get: { menuBarMode }, set: { on in
             menuBarMode = on
+            AppDelegate.shared?.setMenuBar(on)
             if on {
-                mainWindows().forEach { $0.close() }
+                mainWindows().forEach { $0.orderOut(nil) }
                 NSApp.setActivationPolicy(.accessory)
             } else {
                 NSApp.setActivationPolicy(.regular)
-                openWindow(id: "main")
+                let windows = mainWindows()
+                if windows.isEmpty { openWindow(id: "main") }  // only if the user closed it earlier
+                windows.forEach { $0.makeKeyAndOrderFront(nil) }
                 NSApp.activate(ignoringOtherApps: true)
             }
         }))
@@ -496,14 +499,48 @@ struct AppMenuItems: View {
     }
 }
 
-// SwiftUI quits a single-Window app when that window closes; menu bar mode closes it on purpose.
+// Menu bar mode uses a plain AppKit status item + popover: SwiftUI's MenuBarExtra left its
+// status button with no action, so clicks did nothing.
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    static weak var shared: AppDelegate?
+    var item: NSStatusItem?
+    let popover = NSPopover()
+
+    override init() { super.init(); AppDelegate.shared = self }
+
+    // keep running with no window: menu bar mode hides it, and the user may close it
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        popover.behavior = .transient
+        popover.contentViewController = NSHostingController(rootView: ContentView(inMenuBar: true).frame(width: 580, height: 420))
+        setMenuBar(UserDefaults.standard.bool(forKey: "menuBarMode"))
+    }
+
+    func setMenuBar(_ on: Bool) {
+        if on, item == nil {
+            let i = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            i.button?.image = NSImage(systemSymbolName: "checkmark.rectangle.stack", accessibilityDescription: "Git-R-Done")
+            i.button?.target = self
+            i.button?.action = #selector(togglePopover)
+            item = i
+        } else if !on, let i = item {
+            popover.performClose(nil)
+            NSStatusBar.system.removeStatusItem(i)
+            item = nil
+        }
+    }
+
+    @objc func togglePopover() {
+        guard let button = item?.button else { return }
+        if popover.isShown { popover.performClose(nil); return }
+        NSApp.activate(ignoringOtherApps: true)  // accessory apps aren't active; the popover needs key focus
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
 }
 
 @main struct GitRDoneApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @AppStorage("menuBarMode") var menuBarMode = false
 
     init() {
         if CommandLine.arguments.contains("--selftest") { selfTest(); exit(0) }
@@ -517,10 +554,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .defaultSize(width: 580, height: 300)
             .defaultPosition(.bottomTrailing)
             .commands { CommandGroup(after: .toolbar) { AppMenuItems() } }
-        MenuBarExtra("Git-R-Done", systemImage: "checkmark.rectangle.stack", isInserted: $menuBarMode) {
-            ContentView(inMenuBar: true).frame(width: 580, height: 420)
-        }
-        .menuBarExtraStyle(.window)
     }
 }
 
