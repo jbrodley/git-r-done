@@ -244,6 +244,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                                              "\(t.split(separator: "|")[0]): \(d.name)", url: d.url)
                     }
                     self.deploys[t] = d
+                    // drop deploys finished over an hour ago; the 10-min merge window keeps a just-merged repo whose run hasn't started yet
+                    if !d.running, Date().timeIntervalSince(self.lastMerge) > 600,
+                       let u = ISO8601DateFormatter().date(from: d.updated), -u.timeIntervalSinceNow > 3600 { self.untrack(t) }
                 }
             }
         }
@@ -348,21 +351,24 @@ struct DeployPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Deploys").font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(targets, id: \.self) { t in row(t, deploys[t]) }
+            // redraw every 10s so "deployed Xm ago" keeps counting between fetches
+            TimelineView(.periodic(from: .now, by: 10)) { ctx in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(targets, id: \.self) { t in row(t, deploys[t], now: ctx.date) }
+                    }
                 }
             }
         }
         .padding(8).frame(width: 170)
     }
 
-    func row(_ t: String, _ d: Deploy?) -> some View {
+    func row(_ t: String, _ d: Deploy?, now: Date) -> some View {
         let repo = String(t.split(separator: "|")[0].split(separator: "/").last ?? "")
         let status: String = {
             guard let d else { return "no runs yet" }
-            if d.running { return "running \(ago(d.created))" }
-            return (d.conclusion == "success" ? "deployed " : "\(d.conclusion ?? "done") ") + "\(ago(d.updated)) ago"
+            if d.running { return "running \(ago(d.created, now: now))" }
+            return (d.conclusion == "success" ? "deployed " : "\(d.conclusion ?? "done") ") + "\(ago(d.updated, now: now)) ago"
         }()
         return VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 4) {
