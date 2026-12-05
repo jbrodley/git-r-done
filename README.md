@@ -16,6 +16,7 @@ It sits in the bottom-right corner of your screen, either floating above other w
 - **Merge readiness.** A green **Merge** button appears only when GitHub reports the PR as cleanly mergeable, it isn't a draft, and every review thread is resolved. Otherwise the row says why: `draft`, `conflicts`, `behind`, `blocked`, `unstable` or `checking…`.
 - **Merge with confirmation.** Uses the repo's default merge method (merge, squash or rebase).
 - **Click a PR to open it in Chrome.** Falls back to your default browser if Chrome isn't installed.
+- **Mine toggle.** The **Mine** button in the header switches between all open PRs and only the ones you wrote or are assigned to.
 - **Hide repos you don't care about.** Right-click a repo header or a PR and choose **Hide**. Bring them back from **View → Hidden Repos**. Hidden repos are remembered.
 - **View → Always on Top** switches between floating and normal window level. The setting is remembered.
 - **Auto-refresh** every 5, 30 or 60 seconds, set in **View → Refresh Every** (default 30). Press ⌘R to refresh now.
@@ -47,7 +48,7 @@ It's one SwiftUI file (`GitRDone.swift`) with no dependencies. Here's what it do
 
 1. At launch, `gh api user` and `gh api user/orgs` find your login and your orgs. Restart the app after joining a new org.
 2. On each refresh, one GraphQL search, `is:pr is:open archived:false user:<you> org:<org>…`, fetches the PRs. `gh --jq` flattens the results.
-   The search costs about 2 GraphQL points, so even the 5-second refresh (about 1,440 points an hour) stays under GitHub's 5,000 points an hour.
+   The search costs about 3 GraphQL points, so even the 5-second refresh (about 2,160 points an hour) stays under GitHub's 5,000 points an hour.
 3. Clicking the comment bubble looks up the first unresolved thread's link on demand.
 4. Merging runs `gh pr merge <url> --<method>`.
 

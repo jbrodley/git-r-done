@@ -6,6 +6,7 @@ struct PR: Identifiable, Decodable, Hashable {
     let merge: String      // mergeStateStatus: CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE, UNKNOWN...
     let checks: String     // SUCCESS, FAILURE, ERROR, PENDING, EXPECTED, NONE
     let unresolved: Int
+    let mine: Bool  // authored by or assigned to me
     let method: String     // repo's default merge method for the viewer: MERGE, SQUASH, REBASE
     var id: String { url }
     var ready: Bool { merge == "CLEAN" && !isDraft && unresolved == 0 }
@@ -26,7 +27,8 @@ struct PR: Identifiable, Decodable, Hashable {
 // GraphQL flattened by gh's --jq into [PR]
 let query = """
 query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on PullRequest {
-  number title url isDraft mergeStateStatus
+  number title url isDraft mergeStateStatus viewerDidAuthor
+  assignees(first: 10) { nodes { isViewer } }
   repository { nameWithOwner viewerDefaultMergeMethod }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
   reviewThreads(first: 100) { nodes { isResolved } } } } } }
@@ -34,6 +36,7 @@ query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on
 let flatten = """
 [.data.search.nodes[] | {repo: .repository.nameWithOwner, number, title, url, isDraft,
   merge: .mergeStateStatus, method: .repository.viewerDefaultMergeMethod,
+  mine: (.viewerDidAuthor or any(.assignees.nodes[]; .isViewer)),
   checks: (.commits.nodes[0].commit.statusCheckRollup.state // "NONE"),
   unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length)}]
 """
@@ -181,7 +184,8 @@ struct ContentView: View {
     @AppStorage("alwaysOnTop") var onTop = true
     @AppStorage("hiddenRepos") var hiddenRaw = ""  // newline-separated owner/name
     @State var pending: PR?
-    var visible: [PR] { let h = Set(lines(hiddenRaw)); return store.prs.filter { !h.contains($0.repo) } }
+    @AppStorage("onlyMine") var onlyMine = false
+    var visible: [PR] { let h = Set(lines(hiddenRaw)); return store.prs.filter { !h.contains($0.repo) && (!onlyMine || $0.mine) } }
     @AppStorage("refreshSeconds") var refreshSeconds = 30
 
     var body: some View {
@@ -190,6 +194,8 @@ struct ContentView: View {
                 Text("\(visible.count) open PRs" + (visible.count < store.prs.count ? " (\(store.prs.count - visible.count) hidden)" : ""))
                     .font(.system(size: 13)).foregroundStyle(.secondary)
                 Spacer()
+                Toggle("Mine", isOn: $onlyMine).toggleStyle(.button).controlSize(.small)
+                    .help("Only PRs you authored or are assigned to")
                 if store.loading { ProgressView().controlSize(.small) }
                 Button { store.refresh() } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless).keyboardShortcut("r")
@@ -271,14 +277,14 @@ func lines(_ s: String) -> [String] { s.split(separator: "\n").map(String.init) 
 
 func selfTest() {
     let json = """
-    [{"repo":"a/b","number":1,"title":"t","url":"u1","isDraft":false,"merge":"CLEAN","checks":"SUCCESS","unresolved":0,"method":"SQUASH"},
-     {"repo":"a/b","number":2,"title":"t","url":"u2","isDraft":false,"merge":"CLEAN","checks":"SUCCESS","unresolved":2,"method":"MERGE"},
-     {"repo":"a/b","number":3,"title":"t","url":"u3","isDraft":true,"merge":"CLEAN","checks":"NONE","unresolved":0,"method":"MERGE"}]
+    [{"repo":"a/b","number":1,"title":"t","url":"u1","isDraft":false,"merge":"CLEAN","checks":"SUCCESS","unresolved":0,"mine":true,"method":"SQUASH"},
+     {"repo":"a/b","number":2,"title":"t","url":"u2","isDraft":false,"merge":"CLEAN","checks":"SUCCESS","unresolved":2,"mine":false,"method":"MERGE"},
+     {"repo":"a/b","number":3,"title":"t","url":"u3","isDraft":true,"merge":"CLEAN","checks":"NONE","unresolved":0,"mine":false,"method":"MERGE"}]
     """
     let prs = try! JSONDecoder().decode([PR].self, from: Data(json.utf8))
     assert(prs[0].ready)
     assert(!prs[1].ready && prs[1].blocker == "comments")
     assert(!prs[2].ready && prs[2].blocker == "draft")
     let live = try! fetchPRs(try! searchQuery())  // exercises gh + jq + decode end to end
-    print("selftest ok; live PRs: \(live.count), ready: \(live.filter(\.ready).count)")
+    print("selftest ok; live PRs: \(live.count), ready: \(live.filter(\.ready).count), mine: \(live.filter(\.mine).count)")
 }
