@@ -1,3 +1,5 @@
+<img src="icon.png" width="128" alt="Git-R-Done icon">
+
 # Git-R-Done
 
 A tiny macOS window that lists every open pull request across your personal repos and your organizations' repos, with each PR's build status, unresolved comments, and a one-click merge button.
