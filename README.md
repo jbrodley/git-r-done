@@ -1,0 +1,56 @@
+# Git-R-Done
+
+A tiny macOS window that lists every open pull request across your personal repos and your organizations' repos, with each PR's build status, unresolved comments, and a one-click merge button.
+
+It sits in the bottom-right corner of your screen, either floating above other windows or behind them, your choice.
+
+## Features
+
+- **All your open PRs in one place.** Covers every repo owned by you or by any org you belong to, grouped by repo.
+- **Build status** for the latest commit:
+  - ✅ checks passed
+  - ❌ checks failed
+  - 🕒 checks running
+  - ➖ no checks
+- **Unresolved review threads.** An orange bubble with the count.
+- **Merge readiness.** A green **Merge** button appears only when GitHub reports the PR as cleanly mergeable, it isn't a draft, and every review thread is resolved. Otherwise the row says why: `draft`, `conflicts`, `behind`, `blocked`, `unstable` or `checking…`.
+- **Merge with confirmation.** Uses the repo's default merge method (merge, squash or rebase).
+- **Click a PR to open it in Chrome.** Falls back to your default browser if Chrome isn't installed.
+- **View → Always on Top** switches between floating and normal window level. The setting is remembered.
+- **Auto-refresh every 60 seconds.** Press ⌘R to refresh now.
+
+## Requirements
+
+- macOS 14+
+- Xcode Command Line Tools (`xcode-select --install`), for `swiftc`
+- [GitHub CLI](https://cli.github.com/), logged in (`gh auth login`)
+
+Git-R-Done has no token setup of its own. It shells out to `gh`, so it sees exactly what your `gh` login sees.
+
+## Build & install
+
+```bash
+./build.sh            # builds build/Git-R-Done.app
+./build.sh --install  # also copies it to /Applications
+```
+
+Run a self-test. It checks the readiness logic and does one live fetch through `gh`:
+
+```bash
+build/Git-R-Done.app/Contents/MacOS/GitRDone --selftest
+```
+
+## How it works
+
+It's one SwiftUI file (`GitRDone.swift`) with no dependencies. Each refresh does three things:
+
+1. `gh api user` and `gh api user/orgs` find your login and your orgs.
+2. One GraphQL search, `is:pr is:open archived:false user:<you> org:<org>…`, fetches the PRs. `gh --jq` flattens the results.
+3. Merging runs `gh pr merge <url> --<method>`.
+
+## Known limits
+
+- Shows only the first 100 open PRs.
+- Right after a push, GitHub computes mergeability lazily, so a PR may show `checking…` until the next refresh.
+- Orgs that restrict OAuth app access may not appear in `gh api user/orgs`.
+- The app is ad-hoc signed and isn't notarized. Build it locally rather than downloading a binary.
