@@ -25,7 +25,7 @@ It sits in the bottom-right corner of your screen, either floating above other w
 - **Update button.** For PRs whose branch is `behind`, a blue **Update** button merges the base branch into the PR branch (`gh pr update-branch`).
 - **Merge with confirmation.** Uses the repo's default merge method (merge, squash or rebase).
 - **Click a PR to open it in Chrome.** Falls back to your default browser if Chrome isn't installed.
-- **Deploy panel.** When a PR leaves the list, either merged here or on GitHub, its repo appears in the panel on the right. The panel follows the latest push-triggered workflow run on the branch the PR merged into, which is your CI/CD pipeline. It shows `running 2m` while the run is going, then `deployed 5m ago`, or the failure. A finished deploy drops off the panel an hour after it completes. Click an entry to open the run. Right-click it and choose **Stop tracking** to remove it.
+- **Deploy panel.** When a PR leaves the list, either merged here or on GitHub, its repo appears in the panel on the right. The panel follows the latest push-triggered workflow run on the branch the PR merged into, which is your CI/CD pipeline. It shows `running 2m` while the run is going, with `· 1 queued` if newer runs are waiting behind it, then `deployed 5m ago`, or the failure. A finished deploy drops off the panel an hour after it completes. Click an entry to open the run. Right-click it and choose **Stop tracking** to remove it.
 - **Notifications.** You get a macOS notification when a PR's checks pass or fail, when a PR becomes ready to merge, or when a deploy finishes. Click the notification to open the PR or the run. Notifications skip hidden repos and follow the Mine toggle.
 - **Mine toggle.** The **Mine** button in the header switches between all open PRs and only the ones you wrote or are assigned to.
 - **Hide repos you don't care about.** Right-click a repo header or a PR and choose **Hide**. Bring them back from **Hidden Repos** in the settings. Hidden repos are remembered.
@@ -64,7 +64,7 @@ It's one SwiftUI file (`GitRDone.swift`) with no dependencies. Here's what it do
    The search costs about 4 GraphQL points, so even the 5-second refresh (about 2,880 points an hour) stays under GitHub's 5,000 points an hour.
 3. Clicking the comment bubble looks up the first unresolved thread's link on demand.
 4. Merging runs `gh pr merge <url> --<method>`. **Update** runs `gh pr update-branch <url>`.
-5. The deploy panel makes one REST call per tracked repo, `actions/runs?event=push&branch=<base>&per_page=1`. It calls every 10 seconds while a run is in progress or within 3 minutes of a merge, otherwise every 5 minutes. REST has its own 5,000-requests-an-hour limit, separate from GraphQL.
+5. The deploy panel makes one REST call per tracked repo, `actions/runs?event=push&branch=<base>&per_page=10`, and shows the run in progress rather than a newer one queued behind it. It calls every 10 seconds while a run is in progress or within 3 minutes of a merge, otherwise every 5 minutes. REST has its own 5,000-requests-an-hour limit, separate from GraphQL.
    This is cheaper than `gh run watch`, which polls every 3 seconds by default.
 
 | What | When | Cost |

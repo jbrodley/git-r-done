@@ -32,6 +32,7 @@ struct PR: Identifiable, Decodable, Hashable {
 // Latest push-triggered workflow run on a branch: what a merge kicks off (CI/CD).
 struct Deploy: Decodable, Equatable {
     let name: String, status: String, conclusion: String?, url: String, created: String, updated: String
+    let queued: Int  // newer runs waiting behind this one
     var running: Bool { status != "completed" }
 }
 
@@ -102,13 +103,16 @@ func firstUnresolvedCommentURL(_ prURL: String) throws -> String? {
 }
 
 // target is "owner/repo|branch". One REST call.
-// shortcut: shows only the newest push run; if a merge starts CI and CD separately, whichever started last wins
+// Shows the run in progress (oldest one, if several) so a queued run waiting behind it doesn't hide it; otherwise the newest.
+// shortcut: looks at the last 10 push runs; if a merge starts CI and CD separately, whichever started last wins
 func fetchDeploy(_ target: String) throws -> Deploy? {
     let parts = target.split(separator: "|", maxSplits: 1).map(String.init)
     guard parts.count == 2 else { return nil }
     let branch = parts[1].addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? parts[1]
-    let out = try gh(["api", "repos/\(parts[0])/actions/runs?event=push&per_page=1&branch=\(branch)", "--jq",
-                      ".workflow_runs[0] // empty | {name, status, conclusion, url: .html_url, created: .created_at, updated: .updated_at}"])
+    let out = try gh(["api", "repos/\(parts[0])/actions/runs?event=push&per_page=10&branch=\(branch)", "--jq",
+                      ".workflow_runs as $r | ([$r[] | select(.status == \"in_progress\")] | last) // $r[0] // empty"
+                      + " | {name, status, conclusion, url: .html_url, created: .created_at, updated: .updated_at,"
+                      + " queued: [$r[] | select(.status | IN(\"queued\", \"pending\", \"waiting\", \"requested\"))] | length}"])
     return out.isEmpty ? nil : try JSONDecoder().decode(Deploy.self, from: out)
 }
 
@@ -367,7 +371,7 @@ struct DeployPanel: View {
         let repo = String(t.split(separator: "|")[0].split(separator: "/").last ?? "")
         let status: String = {
             guard let d else { return "no runs yet" }
-            if d.running { return "running \(ago(d.created, now: now))" }
+            if d.running { return "running \(ago(d.created, now: now))" + (d.queued > 0 && d.status == "in_progress" ? " · \(d.queued) queued" : "") }
             return (d.conclusion == "success" ? "deployed " : "\(d.conclusion ?? "done") ") + "\(ago(d.updated, now: now)) ago"
         }()
         return VStack(alignment: .leading, spacing: 1) {
