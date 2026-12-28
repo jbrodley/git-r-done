@@ -9,6 +9,7 @@ struct PR: Identifiable, Decodable, Hashable {
     let checks: String     // SUCCESS, FAILURE, ERROR, PENDING, EXPECTED, NONE
     let failed: String?    // name of the first failing check
     let review: String?    // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, or nil
+    let author: String     // login; "ghost" if the account was deleted
     let created: String    // ISO 8601
     let unresolved: Int
     let mine: Bool  // authored by or assigned to me
@@ -39,7 +40,7 @@ struct Deploy: Decodable, Equatable {
 // GraphQL flattened by gh's --jq into [PR]
 let query = """
 query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on PullRequest {
-  number title url isDraft mergeStateStatus viewerDidAuthor baseRefName reviewDecision createdAt
+  number title url isDraft mergeStateStatus viewerDidAuthor baseRefName reviewDecision createdAt author { login }
   assignees(first: 10) { nodes { isViewer } }
   repository { nameWithOwner viewerDefaultMergeMethod }
   commits(last: 1) { nodes { commit { statusCheckRollup { state
@@ -48,7 +49,7 @@ query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on
 """
 let flatten = """
 [.data.search.nodes[] | {repo: .repository.nameWithOwner, number, title, url, isDraft,
-  base: .baseRefName, review: .reviewDecision, created: .createdAt,
+  base: .baseRefName, review: .reviewDecision, created: .createdAt, author: (.author.login // "ghost"),
   merge: .mergeStateStatus, method: .repository.viewerDefaultMergeMethod,
   mine: (.viewerDidAuthor or any(.assignees.nodes[]; .isViewer)),
   checks: (.commits.nodes[0].commit.statusCheckRollup.state // "NONE"),
@@ -299,7 +300,7 @@ struct Row: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(pr.title).lineLimit(1).font(.system(size: 14))
                 HStack(spacing: 4) {
-                    Text("#\(pr.number) · \(ago(pr.created))").foregroundStyle(.secondary)
+                    Text("#\(pr.number) · \(ago(pr.created)) · \(pr.author)").foregroundStyle(.secondary)
                     if let f = pr.failed { Text("✗ \(f)").foregroundStyle(.red) }
                 }.font(.system(size: 12)).lineLimit(1)
             }
@@ -573,10 +574,10 @@ func lines(_ s: String) -> [String] { s.split(separator: "\n").map(String.init) 
 // precondition, not assert: assert is compiled out of the -O build
 func selfTest() {
     let json = """
-    [{"repo":"a/b","number":1,"title":"t","url":"u1","isDraft":false,"base":"main","created":"2026-01-01T00:00:00Z","merge":"CLEAN","checks":"SUCCESS","unresolved":0,"mine":true,"method":"SQUASH"},
-     {"repo":"a/b","number":2,"title":"t","url":"u2","isDraft":false,"base":"main","created":"2026-01-01T00:00:00Z","merge":"CLEAN","checks":"FAILURE","failed":"test","review":"APPROVED","unresolved":2,"mine":false,"method":"MERGE"},
-     {"repo":"a/b","number":3,"title":"t","url":"u3","isDraft":true,"base":"main","created":"2026-01-01T00:00:00Z","merge":"CLEAN","checks":"NONE","unresolved":0,"mine":false,"method":"MERGE"},
-     {"repo":"a/b","number":4,"title":"t","url":"u4","isDraft":false,"base":"main","created":"2026-01-01T00:00:00Z","merge":"BEHIND","checks":"SUCCESS","unresolved":0,"mine":false,"method":"MERGE"}]
+    [{"repo":"a/b","number":1,"title":"t","url":"u1","isDraft":false,"base":"main","author":"me","created":"2026-01-01T00:00:00Z","merge":"CLEAN","checks":"SUCCESS","unresolved":0,"mine":true,"method":"SQUASH"},
+     {"repo":"a/b","number":2,"title":"t","url":"u2","isDraft":false,"base":"main","author":"me","created":"2026-01-01T00:00:00Z","merge":"CLEAN","checks":"FAILURE","failed":"test","review":"APPROVED","unresolved":2,"mine":false,"method":"MERGE"},
+     {"repo":"a/b","number":3,"title":"t","url":"u3","isDraft":true,"base":"main","author":"me","created":"2026-01-01T00:00:00Z","merge":"CLEAN","checks":"NONE","unresolved":0,"mine":false,"method":"MERGE"},
+     {"repo":"a/b","number":4,"title":"t","url":"u4","isDraft":false,"base":"main","author":"me","created":"2026-01-01T00:00:00Z","merge":"BEHIND","checks":"SUCCESS","unresolved":0,"mine":false,"method":"MERGE"}]
     """
     let prs = try! JSONDecoder().decode([PR].self, from: Data(json.utf8))
     precondition(prs[0].ready)
@@ -587,7 +588,7 @@ func selfTest() {
     precondition(ago("2026-01-01T00:00:00Z", now: t0.addingTimeInterval(90)) == "1m")
     precondition(ago("2026-01-01T00:00:00Z", now: t0.addingTimeInterval(3 * 86400)) == "3d")
     let live = try! fetchPRs(try! searchQuery())  // exercises gh + jq + decode end to end
-    print("selftest ok; live PRs: \(live.count), ready: \(live.filter(\.ready).count), mine: \(live.filter(\.mine).count), failing: \(live.compactMap(\.failed))")
+    print("selftest ok; live PRs: \(live.count), ready: \(live.filter(\.ready).count), mine: \(live.filter(\.mine).count), failing: \(live.compactMap(\.failed)), authors: \(Set(live.map(\.author)).sorted())")
     if let pr = live.first {
         let d = try! fetchDeploy("\(pr.repo)|\(pr.base)")
         print("deploy \(pr.repo)@\(pr.base): \(d.map { "\($0.name) \($0.status)/\($0.conclusion ?? "-") \(ago($0.updated)) ago" } ?? "none")")

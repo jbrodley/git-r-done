@@ -20,6 +20,7 @@ It sits in the bottom-right corner of your screen, either floating above other w
   The name of the first failing check appears next to the PR number, for example `✗ test`.
 - **Review state.** Shows whether the PR is approved, has changes requested, or still needs a review.
 - **Age.** How long the PR has been open, for example `#172 · 3d`.
+- **Author.** The GitHub login of whoever opened the PR, after the age: `#172 · 3d · octocat`.
 - **Unresolved review threads.** An orange bubble shows the count. Click it to jump straight to the first unresolved thread.
 - **Merge readiness.** A green **Merge** button appears only when GitHub reports the PR as cleanly mergeable, it isn't a draft, and every review thread is resolved. Otherwise the row says why: `draft`, `conflicts`, `blocked`, `unstable` or `checking…`.
 - **Update button.** For PRs whose branch is `behind`, a blue **Update** button merges the base branch into the PR branch (`gh pr update-branch`).
