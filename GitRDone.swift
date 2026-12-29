@@ -1,6 +1,9 @@
 import SwiftUI
 import AppKit
 import UserNotifications
+import ServiceManagement
+
+struct Review: Decodable, Hashable { let id: String, state: String, author: String }
 
 struct PR: Identifiable, Decodable, Hashable {
     let repo: String, number: Int, title: String, url: String, isDraft: Bool
@@ -14,6 +17,7 @@ struct PR: Identifiable, Decodable, Hashable {
     let unresolved: Int
     let mine: Bool  // authored by or assigned to me
     let method: String     // repo's default merge method for the viewer: MERGE, SQUASH, REBASE
+    let newReview: Review?  // newest review, or nil if I wrote it
     var id: String { url }
     var ready: Bool { merge == "CLEAN" && !isDraft && unresolved == 0 }
     var blocker: String {
@@ -45,6 +49,7 @@ query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on
   repository { nameWithOwner viewerDefaultMergeMethod }
   commits(last: 1) { nodes { commit { statusCheckRollup { state
     contexts(first: 30) { nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } }
+  reviews(last: 1, states: [APPROVED, CHANGES_REQUESTED, COMMENTED]) { nodes { id state viewerDidAuthor author { login } } }
   reviewThreads(first: 100) { nodes { isResolved } } } } } }
 """
 let flatten = """
@@ -55,6 +60,7 @@ let flatten = """
   checks: (.commits.nodes[0].commit.statusCheckRollup.state // "NONE"),
   failed: ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
     | select((.conclusion // .state) | IN("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE")) | (.name // .context)][0]),
+  newReview: ([.reviews.nodes[] | select(.viewerDidAuthor | not) | {id, state, author: (.author.login // "ghost")}][0]),
   unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length)}]
 """
 
@@ -87,7 +93,7 @@ func searchQuery() throws -> String {
     return "is:pr is:open archived:false user:\(me) \(orgs)"
 }
 
-// Costs ~4 GraphQL points; nesting thread comments here made it ~102, too much to poll.
+// Costs ~5 GraphQL points; nesting thread comments here made it ~102, too much to poll.
 // shortcut: first 100 results only, paginate if you ever have >100 open PRs
 func fetchPRs(_ q: String) throws -> [PR] {
     let data = try gh(["api", "graphql", "-f", "query=\(query)", "-f", "q=\(q)", "--jq", flatten])
@@ -115,6 +121,26 @@ func fetchDeploy(_ target: String) throws -> Deploy? {
                       + " | {name, status, conclusion, url: .html_url, created: .created_at, updated: .updated_at,"
                       + " queued: [$r[] | select(.status | IN(\"queued\", \"pending\", \"waiting\", \"requested\"))] | length}"])
     return out.isEmpty ? nil : try JSONDecoder().decode(Deploy.self, from: out)
+}
+
+// Only for my PRs: reviews on everyone else's would be noise.
+func reviewNotice(old: PR, new: PR) -> String? {
+    guard new.mine, let r = new.newReview, r.id != old.newReview?.id else { return nil }
+    switch r.state {
+    case "APPROVED": return "\(r.author) approved"
+    case "CHANGES_REQUESTED": return "\(r.author) requested changes"
+    default: return "\(r.author) reviewed"
+    }
+}
+
+func visiblePRs(_ prs: [PR], hidden: String, onlyMine: Bool) -> [PR] {
+    let h = Set(lines(hidden))
+    return prs.filter { !h.contains($0.repo) && (!onlyMine || $0.mine) }
+}
+
+// Percentages are padded with a digit-width space so the item doesn't jump at 9% → 10%.
+func barText(_ parts: [(name: String, value: String?)]) -> String {
+    parts.compactMap { p in p.value.map { p.name + " " + (p.name != "PR" && $0.count < 3 ? "\u{2007}" : "") + $0 } }.joined(separator: "  ")
 }
 
 func ago(_ iso: String, now: Date = Date()) -> String {
@@ -227,6 +253,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                     Notifier.shared.send("❌ Checks failed" + (n.failed.map { ": \($0)" } ?? ""), "\(name): \(n.title)", url: n.url)
                 }
             }
+            if let title = reviewNotice(old: o, new: n) { Notifier.shared.send(title, "\(name): \(n.title)", url: n.url) }
             if n.ready && !o.ready { Notifier.shared.send("Ready to merge", "\(name): \(n.title)", url: n.url) }
         }
     }
@@ -400,7 +427,8 @@ struct ContentView: View {
     @AppStorage("hiddenRepos") var hiddenRaw = ""  // newline-separated owner/name
     @State var pending: PR?
     @AppStorage("onlyMine") var onlyMine = false
-    var visible: [PR] { let h = Set(lines(hiddenRaw)); return store.prs.filter { !h.contains($0.repo) && (!onlyMine || $0.mine) } }
+    @AppStorage("showStats") var showStats = false
+    var visible: [PR] { visiblePRs(store.prs, hidden: hiddenRaw, onlyMine: onlyMine) }
     var visibleTargets: [String] {
         let h = Set(lines(hiddenRaw)); return store.targets.filter { !h.contains(String($0.split(separator: "|")[0])) }
     }
@@ -424,6 +452,7 @@ struct ContentView: View {
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             }
             .padding(.horizontal, 8).padding(.vertical, 4)
+            if showStats { StatsStrip() }
             if let e = store.error {
                 Text(e).font(.system(size: 13)).foregroundStyle(.red).lineLimit(3).padding(.horizontal, 8)
             }
@@ -472,12 +501,33 @@ struct ContentView: View {
 // The floating window only; the menu bar panel is an NSPanel and must keep its own level.
 @MainActor func mainWindows() -> [NSWindow] { NSApp.windows.filter { !($0 is NSPanel) && $0.title == "Git-R-Done" } }
 
+@MainActor final class LoginItem: ObservableObject {
+    static let shared = LoginItem()
+    // a build folder is not a stable login path: the next build deletes it
+    let installed = Bundle.main.bundleURL.deletingLastPathComponent().lastPathComponent == "Applications"
+    @Published var on = SMAppService.mainApp.status == .enabled
+
+    func set(_ enable: Bool) {
+        let app = SMAppService.mainApp
+        do { if enable { try app.register() } else { try app.unregister() } }
+        catch { if app.status != .requiresApproval { NSAlert(error: error).runModal() } }
+        on = app.status == .enabled
+        if enable, app.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+    }
+}
+
 // Settings shared by the View menu and the gear menu.
 struct AppMenuItems: View {
     @AppStorage("alwaysOnTop") var onTop = true
     @AppStorage("menuBarMode") var menuBarMode = false
     @AppStorage("hiddenRepos") var hiddenRaw = ""
     @AppStorage("refreshSeconds") var refreshSeconds = 30
+    @AppStorage("showStats") var showStats = false
+    @AppStorage("barCPU") var barCPU = false
+    @AppStorage("barGPU") var barGPU = false
+    @AppStorage("barMemory") var barMemory = false
+    @AppStorage("barPRs") var barPRs = false
+    @ObservedObject var login = LoginItem.shared
     @Environment(\.openWindow) var openWindow
 
     var body: some View {
@@ -495,7 +545,16 @@ struct AppMenuItems: View {
                 NSApp.activate(ignoringOtherApps: true)
             }
         }))
+        Menu("Menu Bar Text") {
+            Toggle("CPU", isOn: $barCPU)
+            Toggle("GPU", isOn: $barGPU)
+            Toggle("Memory", isOn: $barMemory)
+            Toggle("Open PRs", isOn: $barPRs)
+        }.disabled(!menuBarMode)
         Toggle("Always on Top", isOn: $onTop).disabled(menuBarMode)
+        Toggle("Show System Stats", isOn: $showStats)
+        Toggle(login.installed ? "Start at Login" : "Start at Login (install to Applications first)",
+               isOn: Binding(get: { login.on }, set: { login.set($0) })).disabled(!login.installed)
         Picker("Refresh Every", selection: $refreshSeconds) {
             ForEach([5, 30, 60], id: \.self) { Text("\($0) sec").tag($0) }
         }
@@ -528,19 +587,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setMenuBar(UserDefaults.standard.bool(forKey: "menuBarMode"))
     }
 
-    func setMenuBar(_ on: Bool) {
+    @MainActor func setMenuBar(_ on: Bool) {
         if on, item == nil {
-            let i = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            let i = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             i.button?.image = NSImage(systemSymbolName: "checkmark.rectangle.stack", accessibilityDescription: "Git-R-Done")
             i.button?.target = self
             i.button?.action = #selector(togglePopover)
             i.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])  // default is left click only
+            i.button?.imagePosition = .imageLeading
+            i.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
             item = i
+            updateBar()
         } else if !on, let i = item {
             popover.performClose(nil)
             NSStatusBar.system.removeStatusItem(i)
             item = nil
         }
+    }
+
+    // Called every 2s by Stats. Sets the title only when it changed: redrawing a menu bar item is costly.
+    @MainActor func updateBar() {
+        guard let button = item?.button else { return }
+        let d = UserDefaults.standard, last = Stats.shared.samples.last, store = Store.shared
+        let count = visiblePRs(store.prs, hidden: d.string(forKey: "hiddenRepos") ?? "", onlyMine: d.bool(forKey: "onlyMine")).count
+        let text = barText([
+            ("CPU", d.bool(forKey: "barCPU") ? percent(last?.cpu) : nil),
+            ("GPU", d.bool(forKey: "barGPU") ? percent(last?.gpu) : nil),
+            ("MEM", d.bool(forKey: "barMemory") ? percent(last?.memory) : nil),
+            // "3!" means the last refresh failed, so the count may be out of date
+            ("PR", d.bool(forKey: "barPRs") ? (store.loaded ? "\(count)" : "–") + (store.error == nil ? "" : "!") : nil),
+        ])
+        if button.title != text { button.title = text }
     }
 
     @objc func togglePopover() {
@@ -559,6 +636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if UserDefaults.standard.bool(forKey: "menuBarMode") { NSApplication.shared.setActivationPolicy(.accessory) }
         Notifier.shared.start()
         Store.shared.start()
+        Stats.shared.start()
     }
 
     var body: some Scene {
@@ -587,6 +665,22 @@ func selfTest() {
     let t0 = ISO8601DateFormatter().date(from: "2026-01-01T00:00:00Z")!
     precondition(ago("2026-01-01T00:00:00Z", now: t0.addingTimeInterval(90)) == "1m")
     precondition(ago("2026-01-01T00:00:00Z", now: t0.addingTimeInterval(3 * 86400)) == "3d")
+    let review = { (id: String, state: String, mine: Bool) in
+        try! JSONDecoder().decode(PR.self, from: Data(json.split(separator: "\n")[0].dropFirst().dropLast(2).appending(
+            ",\"newReview\":{\"id\":\"\(id)\",\"state\":\"\(state)\",\"author\":\"bob\"}}").replacingOccurrences(of: "\"mine\":true", with: "\"mine\":\(mine)").utf8))
+    }
+    precondition(reviewNotice(old: prs[0], new: review("r1", "APPROVED", true)) == "bob approved")
+    precondition(reviewNotice(old: review("r1", "APPROVED", true), new: review("r2", "CHANGES_REQUESTED", true)) == "bob requested changes")
+    precondition(reviewNotice(old: review("r1", "APPROVED", true), new: review("r1", "APPROVED", true)) == nil)
+    precondition(reviewNotice(old: prs[0], new: review("r1", "APPROVED", false)) == nil)
+    precondition(visiblePRs(prs, hidden: "", onlyMine: true).count == 1 && visiblePRs(prs, hidden: "a/b", onlyMine: false).isEmpty)
+    precondition(barText([("CPU", "9%"), ("GPU", "10%"), ("MEM", nil), ("PR", "3")]) == "CPU \u{2007}9%  GPU 10%  PR 3")
+    let ticks = SystemReader.CPUTicks(busy: 100, total: 1000)
+    precondition(cpuUsage(from: ticks, to: .init(busy: 150, total: 1100)) == 0.5)
+    precondition(cpuUsage(from: ticks, to: ticks) == nil && cpuUsage(from: ticks, to: .init(busy: 5, total: 50)) == nil)
+    precondition(chartSegments([(0, 0.1), (2, nil), (4, 0.2), (6, 0.3)]).map(\.count) == [1, 2])  // missing reading
+    precondition(chartSegments([(0, 0.1), (2, 0.1), (60, 0.2), (62, 0.2)]).map(\.count) == [2, 2])  // sleep
+    print("stats: cpu ticks \(SystemReader.cpuTicks() != nil), gpu \(percent(SystemReader.gpuUsage())), memory \(percent(Sample(time: 0, memoryUsed: SystemReader.memoryUsed()).memory))")
     let live = try! fetchPRs(try! searchQuery())  // exercises gh + jq + decode end to end
     print("selftest ok; live PRs: \(live.count), ready: \(live.filter(\.ready).count), mine: \(live.filter(\.mine).count), failing: \(live.compactMap(\.failed)), authors: \(Set(live.map(\.author)).sorted())")
     if let pr = live.first {
