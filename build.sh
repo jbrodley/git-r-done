@@ -11,7 +11,7 @@ for s in 16 32 128 256 512; do
   sips -z $((s*2)) $((s*2)) icon.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-swiftc -O -swift-version 5 -parse-as-library GitRDone.swift -o "$APP/Contents/MacOS/GitRDone"
+swiftc -O -swift-version 5 -parse-as-library GitRDone.swift SystemStats.swift -o "$APP/Contents/MacOS/GitRDone"
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
