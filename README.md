@@ -85,7 +85,7 @@ It's two Swift files with no dependencies: `GitRDone.swift` is the app, and `Sys
 - Orgs that restrict OAuth app access may not appear in `gh api user/orgs`.
 - Merges are detected only while the app is running: a PR that vanishes from the open list between two refreshes counts as merged. That includes PRs closed without merging, which add the repo to the deploy panel too.
 - The deploy panel shows the newest push-triggered run. If one merge starts several workflows, it shows the one that started last.
-- Only the newest review on a PR is checked, so if two arrive between refreshes you get one notification. Reviews from bots count too.
+- If several people review a PR between two refreshes, you get one notification, for the newest. Reviews from bots count too.
 - With **Mine** off, you also get notifications for bot PRs, such as dependency updates.
 - The app is ad-hoc signed and isn't notarized. Build it locally rather than downloading a binary.
 

@@ -17,7 +17,7 @@ struct PR: Identifiable, Decodable, Hashable {
     let unresolved: Int
     let mine: Bool  // authored by or assigned to me
     let method: String     // repo's default merge method for the viewer: MERGE, SQUASH, REBASE
-    let newReview: Review?  // newest review, or nil if I wrote it
+    let newReview: Review?  // newest review by someone else
     var id: String { url }
     var ready: Bool { merge == "CLEAN" && !isDraft && unresolved == 0 }
     var blocker: String {
@@ -49,7 +49,7 @@ query($q: String!) { search(query: $q, type: ISSUE, first: 100) { nodes { ... on
   repository { nameWithOwner viewerDefaultMergeMethod }
   commits(last: 1) { nodes { commit { statusCheckRollup { state
     contexts(first: 30) { nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } }
-  reviews(last: 1, states: [APPROVED, CHANGES_REQUESTED, COMMENTED]) { nodes { id state viewerDidAuthor author { login } } }
+  reviews(last: 10, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) { nodes { id state viewerDidAuthor author { login } } }
   reviewThreads(first: 100) { nodes { isResolved } } } } } }
 """
 let flatten = """
@@ -60,7 +60,7 @@ let flatten = """
   checks: (.commits.nodes[0].commit.statusCheckRollup.state // "NONE"),
   failed: ([.commits.nodes[0].commit.statusCheckRollup.contexts.nodes[]?
     | select((.conclusion // .state) | IN("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE")) | (.name // .context)][0]),
-  newReview: ([.reviews.nodes[] | select(.viewerDidAuthor | not) | {id, state, author: (.author.login // "ghost")}][0]),
+  newReview: ([.reviews.nodes[] | select(.viewerDidAuthor | not) | {id, state, author: (.author.login // "ghost")}][-1]),
   unresolved: ([.reviewThreads.nodes[] | select(.isResolved | not)] | length)}]
 """
 
@@ -129,7 +129,8 @@ func reviewNotice(old: PR, new: PR) -> String? {
     switch r.state {
     case "APPROVED": return "\(r.author) approved"
     case "CHANGES_REQUESTED": return "\(r.author) requested changes"
-    default: return "\(r.author) reviewed"
+    case "DISMISSED": return nil  // still fetched, so dismissing one doesn't make an older review look new
+    default: return "\(r.author) commented"
     }
 }
 
@@ -479,7 +480,9 @@ struct ContentView: View {
         .frame(minWidth: 280, minHeight: 120)
         .onAppear {
             guard !inMenuBar else { return }
-            if menuBarMode { DispatchQueue.main.async { mainWindows().forEach { $0.orderOut(nil) } } }  // launched in menu bar mode
+            // launched in menu bar mode; later appearances are the user reopening the app, so keep those
+            if menuBarMode, !AppDelegate.windowSeen { DispatchQueue.main.async { mainWindows().forEach { $0.orderOut(nil) } } }
+            AppDelegate.windowSeen = true
             applyLevel()
         }
         .onChange(of: onTop) { applyLevel() }
@@ -573,6 +576,7 @@ struct AppMenuItems: View {
 // status button with no action, so clicks did nothing.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var shared: AppDelegate?
+    @MainActor static var windowSeen = false
     var item: NSStatusItem?
     let popover = NSPopover()
 
@@ -585,6 +589,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.behavior = .transient
         popover.contentViewController = NSHostingController(rootView: ContentView(inMenuBar: true).frame(width: 580, height: 420))
         setMenuBar(UserDefaults.standard.bool(forKey: "menuBarMode"))
+    }
+
+    // the login item can be approved or removed in System Settings while the app runs
+    func applicationDidBecomeActive(_ note: Notification) {
+        LoginItem.shared.on = SMAppService.mainApp.status == .enabled
     }
 
     @MainActor func setMenuBar(_ on: Bool) {
@@ -673,6 +682,7 @@ func selfTest() {
     precondition(reviewNotice(old: review("r1", "APPROVED", true), new: review("r2", "CHANGES_REQUESTED", true)) == "bob requested changes")
     precondition(reviewNotice(old: review("r1", "APPROVED", true), new: review("r1", "APPROVED", true)) == nil)
     precondition(reviewNotice(old: prs[0], new: review("r1", "APPROVED", false)) == nil)
+    precondition(reviewNotice(old: prs[0], new: review("r1", "DISMISSED", true)) == nil)
     precondition(visiblePRs(prs, hidden: "", onlyMine: true).count == 1 && visiblePRs(prs, hidden: "a/b", onlyMine: false).isEmpty)
     precondition(barText([("CPU", "9%"), ("GPU", "10%"), ("MEM", nil), ("PR", "3")]) == "CPU \u{2007}9%  GPU 10%  PR 3")
     let ticks = SystemReader.CPUTicks(busy: 100, total: 1000)
